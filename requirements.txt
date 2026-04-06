@@ -1,0 +1,10 @@
+streamlit
+anthropic
+python-dotenv
+qrcode[pil]
+Pillow
+python-docx
+psd-tools
+openai
+requests
+beautifulsoup4
