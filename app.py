@@ -9,8 +9,9 @@ import qrcode
 from io import BytesIO
 import json
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import psd_tools
+import streamlit.components.v1 as components
 from openai import OpenAI
 import requests
 from bs4 import BeautifulSoup
@@ -496,6 +497,177 @@ Create a high-quality, detailed portrait that captures the character's appearanc
         st.error(f"이미지 생성 실패: {e}")
         return None
 
+# 캐릭터 구조화 추출
+def extract_characters_structured(manuscript):
+    prompt = f"""아래 웹소설 원고를 분석해서 등장인물 정보를 JSON 형식으로만 반환해줘.
+코드블록(```)이나 다른 설명 없이 순수 JSON만 반환:
+
+{{
+  "characters": [
+    {{
+      "name": "캐릭터 이름",
+      "role": "주인공/히로인/빌런/조연",
+      "gender": "남/여",
+      "appearance": "외모 묘사 (머리색, 눈색, 체형, 특징 등 상세히)",
+      "personality": "성격 묘사",
+      "background": "배경/직업/신분",
+      "dalle_prompt": "Portrait of [detailed English description], Korean webtoon illustration style, high quality, detailed face, soft lighting"
+    }}
+  ],
+  "relationships": [
+    {{
+      "from": "캐릭터A 이름",
+      "to": "캐릭터B 이름",
+      "label": "관계 (예: 연인, 라이벌, 친구, 적)"
+    }}
+  ]
+}}
+
+원고 (최대 4000자):
+{manuscript[:4000]}
+"""
+    response = anthropic_client.messages.create(
+        model=model_name,
+        max_tokens=2000,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    text = extract_response_text(response)
+    try:
+        json_match = re.search(r'\{[\s\S]*\}', text)
+        if json_match:
+            return json.loads(json_match.group())
+    except Exception as e:
+        st.error(f"캐릭터 파싱 오류: {e}\n원본: {text[:300]}")
+    return None
+
+
+def generate_mermaid_from_data(characters_data):
+    chars = characters_data.get('characters', [])
+    rels = characters_data.get('relationships', [])
+
+    lines = ["graph LR"]
+    role_styles = {
+        '주인공': 'fill:#4a90d9,color:white',
+        '히로인': 'fill:#e87ba0,color:white',
+        '빌런': 'fill:#c0392b,color:white',
+        '조연': 'fill:#7f8c8d,color:white',
+    }
+
+    for char in chars:
+        safe = re.sub(r'[^\w가-힣]', '_', char['name'])
+        lines.append(f'  {safe}["{char["name"]}\n{char["role"]}"]')
+
+    for rel in rels:
+        f = re.sub(r'[^\w가-힣]', '_', rel['from'])
+        t = re.sub(r'[^\w가-힣]', '_', rel['to'])
+        lines.append(f'  {f} -->|"{rel["label"]}"| {t}')
+
+    for char in chars:
+        safe = re.sub(r'[^\w가-힣]', '_', char['name'])
+        style = role_styles.get(char.get('role', ''), 'fill:#95a5a6,color:white')
+        lines.append(f'  style {safe} {style}')
+
+    return '\n'.join(lines)
+
+
+def render_mermaid(diagram_code):
+    html = f"""<!DOCTYPE html>
+<html>
+<body style="margin:0;background:#fafafa;">
+<div class="mermaid" style="font-size:15px;padding:10px;">
+{diagram_code}
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({{startOnLoad:true,theme:'default',flowchart:{{curve:'basis'}}}});</script>
+</body>
+</html>"""
+    components.html(html, height=450, scrolling=True)
+
+
+def create_visual_relationship_image(characters_data, char_images_dict):
+    import math
+
+    chars = characters_data.get('characters', [])
+    rels = characters_data.get('relationships', [])
+
+    W, H = 1200, 900
+    canvas = Image.new('RGB', (W, H), '#f8f9fa')
+    draw = ImageDraw.Draw(canvas)
+
+    try:
+        font_name = ImageFont.truetype("/System/Library/Fonts/AppleSDGothicNeo.ttc", 15)
+        font_role = ImageFont.truetype("/System/Library/Fonts/AppleSDGothicNeo.ttc", 12)
+        font_rel = ImageFont.truetype("/System/Library/Fonts/AppleSDGothicNeo.ttc", 11)
+    except Exception:
+        font_name = ImageFont.load_default()
+        font_role = font_name
+        font_rel = font_name
+
+    n = len(chars)
+    cx, cy = W // 2, H // 2
+    radius = min(W, H) // 3
+
+    pos = {}
+    for i, char in enumerate(chars):
+        angle = (2 * math.pi * i / n) - math.pi / 2
+        x = cx + int(radius * math.cos(angle))
+        y = cy + int(radius * math.sin(angle))
+        pos[char['name']] = (x, y)
+
+    for rel in rels:
+        fn, tn = rel.get('from', ''), rel.get('to', '')
+        if fn in pos and tn in pos:
+            x1, y1 = pos[fn]
+            x2, y2 = pos[tn]
+            draw.line([(x1, y1), (x2, y2)], fill='#bbbbbb', width=2)
+            mx, my = (x1 + x2) // 2, (y1 + y2) // 2
+            label = rel.get('label', '')
+            bbox = draw.textbbox((0, 0), label, font=font_rel)
+            lw = bbox[2] - bbox[0] + 12
+            lh = bbox[3] - bbox[1] + 6
+            draw.rectangle([mx - lw//2, my - lh//2, mx + lw//2, my + lh//2], fill='white', outline='#cccccc')
+            draw.text((mx - lw//2 + 6, my - lh//2 + 3), label, fill='#555555', font=font_rel)
+
+    THUMB = 110
+    role_colors = {
+        '주인공': '#4a90d9', '히로인': '#e87ba0',
+        '빌런': '#c0392b', '조연': '#7f8c8d',
+    }
+
+    for char in chars:
+        name = char['name']
+        x, y = pos[name]
+        color = role_colors.get(char.get('role', ''), '#95a5a6')
+
+        if name in char_images_dict:
+            ci = char_images_dict[name].copy().convert('RGBA')
+            ci = ci.resize((THUMB, THUMB), Image.LANCZOS)
+            mask = Image.new('L', (THUMB, THUMB), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, THUMB - 1, THUMB - 1], fill=255)
+            canvas.paste(ci, (x - THUMB // 2, y - THUMB // 2), mask)
+            draw.ellipse([x - THUMB//2 - 3, y - THUMB//2 - 3, x + THUMB//2 + 3, y + THUMB//2 + 3],
+                         outline=color, width=4)
+        else:
+            draw.ellipse([x - 55, y - 55, x + 55, y + 55], fill=color, outline='white', width=3)
+            init = name[0] if name else '?'
+            draw.text((x - 10, y - 14), init, fill='white', font=font_name)
+
+        nb = draw.textbbox((0, 0), name, font=font_name)
+        nw = nb[2] - nb[0] + 14
+        draw.rectangle([x - nw//2, y + THUMB//2 + 5, x + nw//2, y + THUMB//2 + 24],
+                       fill=color, outline=color)
+        draw.text((x - nw//2 + 7, y + THUMB//2 + 6), name, fill='white', font=font_name)
+
+        role_text = char.get('role', '')
+        rb = draw.textbbox((0, 0), role_text, font=font_role)
+        rw = rb[2] - rb[0] + 10
+        draw.rectangle([x - rw//2, y + THUMB//2 + 27, x + rw//2, y + THUMB//2 + 44],
+                       fill='white', outline='#dddddd')
+        draw.text((x - rw//2 + 5, y + THUMB//2 + 28), role_text, fill='#666666', font=font_role)
+
+    return canvas
+
+
 # 결과 표시 함수
 def display_results(korean_data, english_data, thai_data, character_images, cover_image):
     """탭으로 구분된 결과 표시"""
@@ -676,6 +848,94 @@ if character_image_files:
             char_name = os.path.splitext(img_file.name)[0]
             character_images[char_name] = img
             st.success(f"✅ 캐릭터 이미지 읽음: {img_file.name} → {char_name}")
+
+# 캐릭터 분석 & 인물관계도 섹션
+st.divider()
+st.subheader("🧑‍🤝‍🧑 캐릭터 분석 & 인물관계도")
+
+if manuscript:
+    if st.button("🔍 캐릭터 분석 시작", use_container_width=False):
+        with st.spinner("원고에서 캐릭터 분석 중..."):
+            cd = extract_characters_structured(manuscript)
+            if cd:
+                st.session_state['characters_data'] = cd
+                st.session_state['char_gen_images'] = {}
+                st.success(f"✅ {len(cd.get('characters', []))}명 캐릭터 발견!")
+            else:
+                st.error("캐릭터 분석 실패. 다시 시도해주세요.")
+
+    if 'characters_data' in st.session_state:
+        cd = st.session_state['characters_data']
+        chars = cd.get('characters', [])
+
+        # 캐릭터 카드
+        st.markdown("#### 등장인물")
+        card_cols = st.columns(min(len(chars), 4))
+        for i, char in enumerate(chars):
+            with card_cols[i % min(len(chars), 4)]:
+                role_emoji = {'주인공': '⭐', '히로인': '💕', '빌런': '😈', '조연': '👤'}.get(char.get('role', ''), '👤')
+                st.markdown(f"**{role_emoji} {char['name']}**")
+                st.caption(f"역할: {char.get('role', '')}")
+                st.caption(f"성별: {char.get('gender', '')}")
+                appearance = char.get('appearance', '')
+                st.caption(f"외모: {appearance[:70]}{'...' if len(appearance) > 70 else ''}")
+                personality = char.get('personality', '')
+                st.caption(f"성격: {personality[:60]}{'...' if len(personality) > 60 else ''}")
+
+        # DALL-E 이미지 생성
+        st.markdown("#### 캐릭터 이미지 생성")
+        if not openai_key:
+            st.warning("OpenAI API 키를 입력하면 DALL-E로 캐릭터 이미지를 자동 생성합니다.")
+        else:
+            if st.button("🎨 DALL-E로 캐릭터 이미지 생성", use_container_width=False):
+                gen_images = {}
+                prog = st.progress(0)
+                status = st.empty()
+                for idx, char in enumerate(chars):
+                    status.info(f"🎨 {char['name']} 이미지 생성 중... ({idx+1}/{len(chars)})")
+                    dalle_desc = char.get('dalle_prompt', char.get('appearance', ''))
+                    img_url = generate_character_image(char['name'], dalle_desc, manuscript[:500])
+                    if img_url:
+                        resp = requests.get(img_url)
+                        img = Image.open(BytesIO(resp.content))
+                        gen_images[char['name']] = img
+                    prog.progress((idx + 1) / len(chars))
+                st.session_state['char_gen_images'] = gen_images
+                status.success(f"✅ {len(gen_images)}개 이미지 생성 완료!")
+
+        gen_imgs = st.session_state.get('char_gen_images', {})
+        all_char_images = {**gen_imgs, **character_images}
+
+        if all_char_images:
+            img_cols = st.columns(min(len(all_char_images), 4))
+            for i, (name, img) in enumerate(all_char_images.items()):
+                with img_cols[i % min(len(all_char_images), 4)]:
+                    st.image(img, caption=name, use_container_width=True)
+
+        # 인물관계도 (Mermaid)
+        st.markdown("#### 인물관계도")
+        mermaid_code = generate_mermaid_from_data(cd)
+        render_mermaid(mermaid_code)
+
+        # PIL 시각화 이미지
+        if st.button("🖼️ 관계도 이미지 생성 (다운로드용)"):
+            with st.spinner("관계도 이미지 생성 중..."):
+                rel_img = create_visual_relationship_image(cd, all_char_images)
+                st.image(rel_img, caption="인물관계도", use_container_width=True)
+                buf = BytesIO()
+                rel_img.save(buf, format="PNG")
+                buf.seek(0)
+                st.download_button(
+                    label="📥 관계도 이미지 다운로드",
+                    data=buf,
+                    file_name="character_relationship.png",
+                    mime="image/png",
+                    key="rel_img_download"
+                )
+else:
+    st.info("원고를 업로드하면 캐릭터 분석을 시작할 수 있습니다.")
+
+st.divider()
 
 # 소개자료 생성 버튼
 if st.button("🚀 소개자료 생성", type="primary", use_container_width=True):
